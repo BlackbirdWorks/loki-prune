@@ -21,6 +21,7 @@ const (
 	dirPerm              = 0750
 	filePerm             = 0600
 	defaultBatchCapacity = 128
+	defaultCreatedDirCap = 16
 )
 
 // FileItem represents a candidate file for rotation.
@@ -102,6 +103,13 @@ func stageRotationItems(
 	result *RotateResult,
 ) error {
 	log := logger.FromContext(ctx)
+	cleanSource := filepath.Clean(opts.SourceDir)
+	sourcePrefix := cleanSource + string(filepath.Separator)
+	var createdDirs map[string]struct{}
+	if !opts.DryRun {
+		createdDirs = make(map[string]struct{}, defaultCreatedDirCap)
+	}
+
 	for _, item := range items {
 		if ctx.Err() != nil {
 			return ctx.Err()
@@ -112,7 +120,7 @@ func stageRotationItems(
 		}
 
 		if !opts.DryRun {
-			if err := moveSingleItem(item, opts.SourceDir, result.RotationDir); err != nil {
+			if err := moveSingleItem(item, cleanSource, sourcePrefix, result.RotationDir, createdDirs); err != nil {
 				log.WarnContext(ctx, "Failed to move item, skipping", "path", item.Path, "err", err)
 
 				continue
@@ -130,20 +138,24 @@ func stageRotationItems(
 func uniqueRotationDirPath(archiveDir string) string {
 	timestamp := time.Now().UTC().Format("2006-01-02-150405")
 	baseName := fmt.Sprintf("rotation-%s", timestamp)
-	entries, _ := os.ReadDir(archiveDir)
+
+	var names []string
+	if f, err := os.Open(archiveDir); err == nil {
+		names, _ = f.Readdirnames(-1)
+		_ = f.Close()
+	}
 
 	candidate := baseName
-	for seq := 1; rotationNameExists(candidate, entries); seq++ {
+	for seq := 1; rotationNameExists(candidate, names); seq++ {
 		candidate = fmt.Sprintf("%s-%d", baseName, seq)
 	}
 
 	return filepath.Join(archiveDir, candidate)
 }
 
-func rotationNameExists(candidate string, entries []os.DirEntry) bool {
+func rotationNameExists(candidate string, names []string) bool {
 	prefix := candidate + "."
-	for _, entry := range entries {
-		name := entry.Name()
+	for _, name := range names {
 		if name == candidate || strings.HasPrefix(name, prefix) {
 			return true
 		}
@@ -152,18 +164,34 @@ func rotationNameExists(candidate string, entries []os.DirEntry) bool {
 	return false
 }
 
-func moveSingleItem(item FileItem, sourceRoot, targetDir string) error {
-	relPath, relErr := filepath.Rel(sourceRoot, item.Path)
-	if relErr != nil {
-		return relErr
+func moveSingleItem(
+	item FileItem,
+	sourceRoot string,
+	sourcePrefix string,
+	targetDir string,
+	createdDirs map[string]struct{},
+) error {
+	var relPath string
+	if strings.HasPrefix(item.Path, sourcePrefix) {
+		relPath = item.Path[len(sourcePrefix):]
+	} else {
+		var relErr error
+		relPath, relErr = filepath.Rel(sourceRoot, item.Path)
+		if relErr != nil {
+			return relErr
+		}
+		if relPath == "." {
+			relPath = filepath.Base(item.Path)
+		}
 	}
-	if relPath == "." {
-		relPath = filepath.Base(item.Path)
-	}
-	destPath := filepath.Join(targetDir, relPath)
+	destPath := joinCleanPath(targetDir, relPath)
+	destDir := filepath.Dir(destPath)
 
-	if mkErr := os.MkdirAll(filepath.Dir(destPath), dirPerm); mkErr != nil {
-		return fmt.Errorf("creating dest dir %s: %w", filepath.Dir(destPath), mkErr)
+	if _, ok := createdDirs[destDir]; !ok {
+		if mkErr := os.MkdirAll(destDir, dirPerm); mkErr != nil {
+			return fmt.Errorf("creating dest dir %s: %w", destDir, mkErr)
+		}
+		createdDirs[destDir] = struct{}{}
 	}
 
 	if renErr := os.Rename(item.Path, destPath); renErr != nil {
@@ -328,7 +356,7 @@ func EnforceRetention(ctx context.Context, archiveDir string, maxRotations int, 
 		return fmt.Errorf("reading archive directory %s: %w", archiveDir, err)
 	}
 
-	allRotations := collectAllRotations(archiveDir, entries)
+	allRotations := collectAllRotations(archiveDir, entries, maxRotations)
 	if len(allRotations) <= maxRotations {
 		return nil
 	}
@@ -361,19 +389,27 @@ type rotationItem struct {
 	path    string
 }
 
-func collectAllRotations(archiveDir string, entries []os.DirEntry) []rotationItem {
-	var items []rotationItem
+func collectAllRotations(archiveDir string, entries []os.DirEntry, maxRotations int) []rotationItem {
+	var candidates []os.DirEntry
 	for _, entry := range entries {
 		name := entry.Name()
 		if !strings.HasPrefix(name, "rotation-") || strings.HasSuffix(name, ".tmp") {
 			continue
 		}
+		candidates = append(candidates, entry)
+	}
+	if len(candidates) <= maxRotations {
+		return nil
+	}
+
+	items := make([]rotationItem, 0, len(candidates))
+	for _, entry := range candidates {
 		info, err := entry.Info()
 		if err != nil {
 			continue
 		}
 		items = append(items, rotationItem{
-			path:    filepath.Join(archiveDir, name),
+			path:    filepath.Join(archiveDir, entry.Name()),
 			modTime: info.ModTime(),
 		})
 	}
@@ -383,17 +419,12 @@ func collectAllRotations(archiveDir string, entries []os.DirEntry) []rotationIte
 
 // CalculateDirSize walks dir recursively and returns the total byte size and file count, skipping ignoreDir.
 func CalculateDirSize(dir, ignoreDir string) (int64, int, error) {
-	var totalSize int64
-	var fileCount int
+	snap, err := walkParallel(dir, ignoreDir, walkOptions{})
+	if err != nil {
+		return 0, 0, err
+	}
 
-	walkErr := WalkRegularFiles(dir, ignoreDir, WalkCallbacks{
-		OnFile: func(item FileItem) {
-			totalSize += item.Size
-			fileCount++
-		},
-	})
-
-	return totalSize, fileCount, walkErr
+	return snap.TotalSize, snap.FileCount, nil
 }
 
 // CollectOldestItems walks dir recursively and returns all files sorted oldest to newest by ModTime.
@@ -406,20 +437,17 @@ func collectOldestItems(dir, ignoreDir string, sizeHint int) ([]FileItem, error)
 		sizeHint = defaultBatchCapacity
 	}
 
-	entries := make([]FileItem, 0, sizeHint)
-
-	walkErr := WalkRegularFiles(dir, ignoreDir, WalkCallbacks{
-		OnFile: func(item FileItem) {
-			entries = append(entries, item)
-		},
+	snap, err := walkParallel(dir, ignoreDir, walkOptions{
+		collectItems: true,
+		sizeHint:     sizeHint,
 	})
-	if walkErr != nil {
-		return nil, walkErr
+	if err != nil {
+		return nil, err
 	}
 
-	slices.SortFunc(entries, func(a, b FileItem) int {
+	slices.SortFunc(snap.Items, func(a, b FileItem) int {
 		return a.ModTime.Compare(b.ModTime)
 	})
 
-	return entries, nil
+	return snap.Items, nil
 }

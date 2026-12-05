@@ -300,27 +300,24 @@ func (t *Tracker) Sync() (int64, int, error) {
 		return t.totalSize, 1, nil
 	}
 
-	newItems := make(map[string]rotator.FileItem, len(t.items))
-	var newTotal int64
-
-	walkErr := rotator.WalkRegularFiles(t.rootPath, t.archiveDir, rotator.WalkCallbacks{
-		OnDir: func(path string) {
-			t.addWatchLocked(path)
-		},
-		OnFile: func(item rotator.FileItem) {
-			newItems[item.Path] = item
-			newTotal += item.Size
-		},
-	})
-
+	snap, walkErr := rotator.CollectAll(t.rootPath, t.archiveDir, len(t.items))
 	if walkErr != nil {
 		return 0, 0, fmt.Errorf("walking %s: %w", t.rootPath, walkErr)
+	}
+
+	for _, dir := range snap.Dirs {
+		t.addWatchLocked(dir)
+	}
+
+	newItems := make(map[string]rotator.FileItem, len(snap.Items))
+	for _, item := range snap.Items {
+		newItems[item.Path] = item
 	}
 
 	t.items = newItems
 	t.sortedItems = nil
 	clear(t.pendingUpdates)
-	t.totalSize = newTotal
+	t.totalSize = snap.TotalSize
 	t.synced = true
 
 	return t.totalSize, len(t.items), nil
