@@ -53,15 +53,15 @@ type Compressor struct {
 
 // New creates a new Compressor.
 func New(cType string, level int) (*Compressor, error) {
-	norm := strings.ToLower(strings.TrimSpace(cType))
-	switch norm {
-	case "zstd", "":
+	norm := strings.TrimSpace(cType)
+	switch {
+	case norm == "" || strings.EqualFold(norm, "zstd"):
 		return NewWithType(TypeZstd, level), nil
-	case "gzip", "gz":
+	case strings.EqualFold(norm, "gzip") || strings.EqualFold(norm, "gz"):
 		return NewWithType(TypeGzip, level), nil
-	case "zip":
+	case strings.EqualFold(norm, "zip"):
 		return NewWithType(TypeZip, level), nil
-	case "none":
+	case strings.EqualFold(norm, "none"):
 		return NewWithType(TypeNone, 0), nil
 	default:
 		return nil, fmt.Errorf("%w: %s", ErrUnsupportedCompression, cType)
@@ -254,8 +254,41 @@ func (c *Compressor) acquireGzipWriter(w io.Writer) (io.WriteCloser, error) {
 	return &pooledWriteCloser{w: gzWriter, pool: c.writerPool, reset: gzWriter.Reset}, nil
 }
 
+func (c *Compressor) acquireFlateWriter(w io.Writer) (io.WriteCloser, error) {
+	if pooled, ok := c.writerPool.Get().(*flate.Writer); ok {
+		pooled.Reset(w)
+
+		return &pooledWriteCloser{w: pooled, pool: c.writerPool, reset: pooled.Reset}, nil
+	}
+
+	lvl := flate.DefaultCompression
+	if c.level >= 1 && c.level <= 9 {
+		lvl = c.level
+	}
+	fw, err := flate.NewWriter(w, lvl)
+	if err != nil {
+		return nil, fmt.Errorf("initializing flate writer: %w", err)
+	}
+
+	return &pooledWriteCloser{w: fw, pool: c.writerPool, reset: fw.Reset}, nil
+}
+
+func fastRelPath(cleanSource, sourcePrefix, path string) (string, error) {
+	if path == cleanSource {
+		return ".", nil
+	}
+	if strings.HasPrefix(path, sourcePrefix) {
+		return path[len(sourcePrefix):], nil
+	}
+
+	return filepath.Rel(cleanSource, path)
+}
+
 func (c *Compressor) archiveWalk(sourceDir string, tw *tar.Writer) error {
-	return filepath.WalkDir(sourceDir, func(path string, d fs.DirEntry, walkErr error) error {
+	cleanSource := filepath.Clean(sourceDir)
+	sourcePrefix := cleanSource + string(filepath.Separator)
+
+	return filepath.WalkDir(cleanSource, func(path string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
 		}
@@ -264,7 +297,7 @@ func (c *Compressor) archiveWalk(sourceDir string, tw *tar.Writer) error {
 			return nil
 		}
 
-		relPath, relErr := filepath.Rel(sourceDir, path)
+		relPath, relErr := fastRelPath(cleanSource, sourcePrefix, path)
 		if relErr != nil {
 			return fmt.Errorf("rel path calculation: %w", relErr)
 		}
@@ -297,25 +330,19 @@ func (c *Compressor) archiveWalk(sourceDir string, tw *tar.Writer) error {
 }
 
 func (c *Compressor) compressZip(sourceDir, targetArchive string) error {
+	cleanSource := filepath.Clean(sourceDir)
+	sourcePrefix := cleanSource + string(filepath.Separator)
+
 	return writeAtomicArchive(targetArchive, func(outFile io.Writer) error {
 		zw := zip.NewWriter(outFile)
-		if c.level > 0 {
-			zw.RegisterCompressor(zip.Deflate, func(out io.Writer) (io.WriteCloser, error) {
-				lvl := flate.DefaultCompression
-				if c.level >= 1 && c.level <= 9 {
-					lvl = c.level
-				}
+		zw.RegisterCompressor(zip.Deflate, c.acquireFlateWriter)
 
-				return flate.NewWriter(out, lvl)
-			})
-		}
-
-		walkErr := filepath.WalkDir(sourceDir, func(path string, d fs.DirEntry, walkErr error) error {
+		walkErr := filepath.WalkDir(cleanSource, func(path string, d fs.DirEntry, walkErr error) error {
 			if walkErr != nil {
 				return walkErr
 			}
 
-			return c.zipWalkEntry(zw, sourceDir, path, d)
+			return c.zipWalkEntry(zw, cleanSource, sourcePrefix, path, d)
 		})
 		if walkErr != nil {
 			return walkErr
@@ -329,12 +356,12 @@ func (c *Compressor) compressZip(sourceDir, targetArchive string) error {
 	})
 }
 
-func (c *Compressor) zipWalkEntry(zw *zip.Writer, sourceDir, path string, d fs.DirEntry) error {
+func (c *Compressor) zipWalkEntry(zw *zip.Writer, cleanSource, sourcePrefix, path string, d fs.DirEntry) error {
 	if !d.IsDir() && !d.Type().IsRegular() {
 		return nil
 	}
 
-	relPath, relErr := filepath.Rel(sourceDir, path)
+	relPath, relErr := fastRelPath(cleanSource, sourcePrefix, path)
 	if relErr != nil {
 		return fmt.Errorf("rel path calculation: %w", relErr)
 	}
