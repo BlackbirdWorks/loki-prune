@@ -157,12 +157,6 @@ func (t *Tracker) removeFSEventItem(path string) {
 	delete(t.pendingUpdates, path)
 }
 
-func (t *Tracker) addWatch(path string) {
-	t.mu.Lock()
-	t.addWatchLocked(path)
-	t.mu.Unlock()
-}
-
 func (t *Tracker) addWatchLocked(path string) {
 	if _, watched := t.watchedDirs[path]; watched {
 		return
@@ -175,7 +169,8 @@ func (t *Tracker) addWatchLocked(path string) {
 // watchRecursively registers a directory and all its subdirectories with the watcher,
 // and queues any already-created files inside it for debounced size updates.
 func (t *Tracker) watchRecursively(dir string) {
-	foundFiles := false
+	var dirs []string
+	var files []string
 	_ = filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
@@ -184,19 +179,32 @@ func (t *Tracker) watchRecursively(dir string) {
 			if t.isArchive(path) {
 				return filepath.SkipDir
 			}
-			t.addWatch(path)
+			dirs = append(dirs, path)
 
 			return nil
 		}
 		if !t.isArchive(path) && d.Type().IsRegular() {
-			t.recordPendingUpdate(path)
-			foundFiles = true
+			files = append(files, path)
 		}
 
 		return nil
 	})
-	if foundFiles {
-		t.triggerDebounce()
+
+	if len(dirs) == 0 && len(files) == 0 {
+		return
+	}
+
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	for _, d := range dirs {
+		t.addWatchLocked(d)
+	}
+	for _, f := range files {
+		t.pendingUpdates[f] = struct{}{}
+	}
+	if len(files) > 0 {
+		t.triggerDebounceLocked()
 	}
 }
 
@@ -204,6 +212,10 @@ func (t *Tracker) triggerDebounce() {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
+	t.triggerDebounceLocked()
+}
+
+func (t *Tracker) triggerDebounceLocked() {
 	if t.closed {
 		return
 	}
@@ -270,8 +282,8 @@ func (t *Tracker) Sync() (int64, int, error) {
 
 	st, err := os.Stat(t.rootPath)
 	if err != nil {
-		if os.IsNotExist(err) {
-			t.items = make(map[string]rotator.FileItem)
+		if errors.Is(err, os.ErrNotExist) {
+			clear(t.items)
 			t.sortedItems = nil
 			clear(t.watchedDirs)
 			clear(t.pendingUpdates)
@@ -285,12 +297,14 @@ func (t *Tracker) Sync() (int64, int, error) {
 	}
 
 	if !st.IsDir() {
-		t.items = map[string]rotator.FileItem{
-			t.rootPath: {
-				Path:    t.rootPath,
-				Size:    st.Size(),
-				ModTime: st.ModTime(),
-			},
+		clear(t.items)
+		if t.items == nil {
+			t.items = make(map[string]rotator.FileItem, 1)
+		}
+		t.items[t.rootPath] = rotator.FileItem{
+			Path:    t.rootPath,
+			Size:    st.Size(),
+			ModTime: st.ModTime(),
 		}
 		t.sortedItems = nil
 		clear(t.pendingUpdates)
@@ -300,24 +314,22 @@ func (t *Tracker) Sync() (int64, int, error) {
 		return t.totalSize, 1, nil
 	}
 
-	snap, walkErr := rotator.CollectAll(t.rootPath, t.archiveDir, len(t.items))
+	if t.items == nil {
+		t.items = make(map[string]rotator.FileItem)
+	}
+
+	dirs, totalSize, walkErr := rotator.CollectIntoMap(t.rootPath, t.archiveDir, t.items)
 	if walkErr != nil {
 		return 0, 0, fmt.Errorf("walking %s: %w", t.rootPath, walkErr)
 	}
 
-	for _, dir := range snap.Dirs {
+	for _, dir := range dirs {
 		t.addWatchLocked(dir)
 	}
 
-	newItems := make(map[string]rotator.FileItem, len(snap.Items))
-	for _, item := range snap.Items {
-		newItems[item.Path] = item
-	}
-
-	t.items = newItems
 	t.sortedItems = nil
 	clear(t.pendingUpdates)
-	t.totalSize = snap.TotalSize
+	t.totalSize = totalSize
 	t.synced = true
 
 	return t.totalSize, len(t.items), nil
@@ -385,6 +397,28 @@ func (t *Tracker) Remove(path string) {
 	if entry, ok := t.items[path]; ok {
 		t.totalSize -= entry.Size
 		delete(t.items, path)
+		t.sortedItems = nil
+	}
+}
+
+// RemoveBatch deletes multiple files from the in-memory cache under a single lock.
+func (t *Tracker) RemoveBatch(items []rotator.FileItem) {
+	if len(items) == 0 {
+		return
+	}
+
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	removed := false
+	for _, item := range items {
+		if entry, ok := t.items[item.Path]; ok {
+			t.totalSize -= entry.Size
+			delete(t.items, item.Path)
+			removed = true
+		}
+	}
+	if removed {
 		t.sortedItems = nil
 	}
 }

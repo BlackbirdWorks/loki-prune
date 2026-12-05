@@ -14,12 +14,13 @@ type ctxKey struct{}
 
 // ParseLevel converts a string representation of a log level into an slog.Level.
 func ParseLevel(levelStr string) slog.Level {
-	switch strings.ToLower(strings.TrimSpace(levelStr)) {
-	case "debug":
+	trimmed := strings.TrimSpace(levelStr)
+	switch {
+	case strings.EqualFold(trimmed, "debug"):
 		return slog.LevelDebug
-	case "warn", "warning":
+	case strings.EqualFold(trimmed, "warn"), strings.EqualFold(trimmed, "warning"):
 		return slog.LevelWarn
-	case "error":
+	case strings.EqualFold(trimmed, "error"):
 		return slog.LevelError
 	default:
 		return slog.LevelInfo
@@ -33,7 +34,7 @@ func New(w io.Writer, logType string, level slog.Level) *slog.Logger {
 		Level: level,
 	}
 
-	if strings.ToLower(strings.TrimSpace(logType)) == "json" {
+	if strings.EqualFold(strings.TrimSpace(logType), "json") {
 		return slog.New(slog.NewJSONHandler(w, opts))
 	}
 

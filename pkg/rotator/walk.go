@@ -99,20 +99,36 @@ func (r *walkWorkerResult) toSnapshot() WalkSnapshot {
 }
 
 func walkParallel(dir, ignoreDir string, opts walkOptions) (WalkSnapshot, error) {
+	rootRes, workerResults, earlySnap, handled, err := walkParallelRaw(dir, ignoreDir, opts)
+	if err != nil {
+		return WalkSnapshot{}, err
+	}
+	if handled {
+		return earlySnap, nil
+	}
+
+	return mergeWorkerResults(rootRes, workerResults, opts), nil
+}
+
+func walkParallelRaw(
+	dir string,
+	ignoreDir string,
+	opts walkOptions,
+) (*walkWorkerResult, []walkWorkerResult, WalkSnapshot, bool, error) {
 	cleanDir := filepath.Clean(dir)
 	st, err := os.Stat(cleanDir)
 	if err != nil {
-		return WalkSnapshot{}, fmt.Errorf("stat path %s: %w", dir, err)
+		return nil, nil, WalkSnapshot{}, false, fmt.Errorf("stat path %s: %w", dir, err)
 	}
 
 	if !st.IsDir() {
-		return singleFileSnapshot(dir, st, opts.collectItems), nil
+		return nil, nil, singleFileSnapshot(dir, st, opts.collectItems), true, nil
 	}
 
 	cleanIgnore := filepath.Clean(ignoreDir)
 	cleanIgnorePrefix := cleanIgnore + string(filepath.Separator)
 	if isIgnoredPath(cleanDir, cleanIgnore, cleanIgnorePrefix) {
-		return WalkSnapshot{}, nil
+		return nil, nil, WalkSnapshot{}, true, nil
 	}
 
 	var rootRes walkWorkerResult
@@ -125,24 +141,29 @@ func walkParallel(dir, ignoreDir string, opts walkOptions) (WalkSnapshot, error)
 		var walkErr error
 		stack, walkErr = stepSingleDir(stack[0], cleanIgnore, cleanIgnorePrefix, opts, &rootRes)
 		if walkErr != nil {
-			return WalkSnapshot{}, walkErr
+			return nil, nil, WalkSnapshot{}, false, walkErr
 		}
 	}
 
 	if len(stack) == 0 {
-		return rootRes.toSnapshot(), nil
+		return nil, nil, rootRes.toSnapshot(), true, nil
 	}
 
 	numWorkers := min(runtime.GOMAXPROCS(0), maxWalkWorkers, len(stack))
 	if numWorkers <= 1 {
 		if seqErr := walkRemainingSequential(stack, cleanIgnore, cleanIgnorePrefix, opts, &rootRes); seqErr != nil {
-			return WalkSnapshot{}, seqErr
+			return nil, nil, WalkSnapshot{}, false, seqErr
 		}
 
-		return rootRes.toSnapshot(), nil
+		return nil, nil, rootRes.toSnapshot(), true, nil
 	}
 
-	return runParallelWorkers(stack, cleanIgnore, cleanIgnorePrefix, opts, &rootRes, numWorkers)
+	workerResults, runErr := runParallelWorkersRaw(stack, cleanIgnore, cleanIgnorePrefix, opts, numWorkers)
+	if runErr != nil {
+		return nil, nil, WalkSnapshot{}, false, runErr
+	}
+
+	return &rootRes, workerResults, WalkSnapshot{}, false, nil
 }
 
 func singleFileSnapshot(dir string, st os.FileInfo, collectItems bool) WalkSnapshot {
@@ -262,14 +283,13 @@ func (s *parallelWalkState) runWorker(res *walkWorkerResult) {
 	}
 }
 
-func runParallelWorkers(
+func runParallelWorkersRaw(
 	initialStack []string,
 	cleanIgnore string,
 	cleanIgnorePrefix string,
 	opts walkOptions,
-	rootRes *walkWorkerResult,
 	numWorkers int,
-) (WalkSnapshot, error) {
+) ([]walkWorkerResult, error) {
 	state := &parallelWalkState{
 		stack:        initialStack,
 		cleanIgnore:  cleanIgnore,
@@ -280,22 +300,20 @@ func runParallelWorkers(
 
 	workerResults := make([]walkWorkerResult, numWorkers)
 	var wg sync.WaitGroup
-	wg.Add(numWorkers)
 
 	for i := range numWorkers {
-		go func(workerID int) {
-			defer wg.Done()
-			state.runWorker(&workerResults[workerID])
-		}(i)
+		wg.Go(func() {
+			state.runWorker(&workerResults[i])
+		})
 	}
 
 	wg.Wait()
 
 	if state.firstErr != nil {
-		return WalkSnapshot{}, state.firstErr
+		return nil, state.firstErr
 	}
 
-	return mergeWorkerResults(rootRes, workerResults, opts), nil
+	return workerResults, nil
 }
 
 func mergeWorkerResults(rootRes *walkWorkerResult, workerResults []walkWorkerResult, opts walkOptions) WalkSnapshot {
@@ -340,6 +358,49 @@ func CollectAll(dir, ignoreDir string, sizeHint int) (WalkSnapshot, error) {
 		collectItems: true,
 		sizeHint:     sizeHint,
 	})
+}
+
+// CollectIntoMap walks dir in parallel (skipping ignoreDir), clearing and populating dst
+// directly from worker buffers without allocating an intermediate merged FileItem slice.
+func CollectIntoMap(dir, ignoreDir string, dst map[string]FileItem) ([]string, int64, error) {
+	rootRes, workerResults, earlySnap, handled, err := walkParallelRaw(dir, ignoreDir, walkOptions{
+		collectDirs:  true,
+		collectItems: true,
+	})
+	if err != nil {
+		return nil, 0, err
+	}
+
+	clear(dst)
+
+	if handled {
+		for _, item := range earlySnap.Items {
+			dst[item.Path] = item
+		}
+
+		return earlySnap.Dirs, earlySnap.TotalSize, nil
+	}
+
+	totalDirs := len(rootRes.dirs)
+	totalSize := rootRes.totalSize
+	for i := range workerResults {
+		totalDirs += len(workerResults[i].dirs)
+		totalSize += workerResults[i].totalSize
+	}
+
+	dirs := make([]string, 0, totalDirs)
+	dirs = append(dirs, rootRes.dirs...)
+	for _, item := range rootRes.items {
+		dst[item.Path] = item
+	}
+	for i := range workerResults {
+		dirs = append(dirs, workerResults[i].dirs...)
+		for _, item := range workerResults[i].items {
+			dst[item.Path] = item
+		}
+	}
+
+	return dirs, totalSize, nil
 }
 
 func isIgnoredPath(path, cleanIgnore, cleanIgnorePrefix string) bool {

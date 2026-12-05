@@ -218,14 +218,15 @@ func (c *Config) validateDaemon() error {
 
 // SetMode validates and sets the daemon mode ("poll" or "fsevent").
 func (c *Config) SetMode(mode string) error {
-	norm := strings.ToLower(strings.TrimSpace(mode))
-	if norm == "" {
-		norm = ModePoll
-	}
-	if norm != ModePoll && norm != ModeFSEvent {
+	trimmed := strings.TrimSpace(mode)
+	switch {
+	case trimmed == "" || strings.EqualFold(trimmed, ModePoll):
+		c.Daemon.Mode = ModePoll
+	case strings.EqualFold(trimmed, ModeFSEvent):
+		c.Daemon.Mode = ModeFSEvent
+	default:
 		return fmt.Errorf("%w: %q", ErrInvalidDaemonMode, mode)
 	}
-	c.Daemon.Mode = norm
 
 	return nil
 }
@@ -357,17 +358,19 @@ func (c *Config) validatePathSizes(idx int) error {
 
 func (c *Config) validateCompression(idx int) error {
 	p := &c.Paths[idx]
-	if p.Rotation.Type == "" {
+	trimmed := strings.TrimSpace(p.Rotation.Type)
+	switch {
+	case trimmed == "" || strings.EqualFold(trimmed, "zstd"):
 		p.Rotation.Type = "zstd"
-	}
-	p.Rotation.Type = strings.ToLower(strings.TrimSpace(p.Rotation.Type))
-	if p.Rotation.Type == "gz" {
+	case strings.EqualFold(trimmed, "gz") || strings.EqualFold(trimmed, "gzip"):
 		p.Rotation.Type = "gzip"
-	}
-
-	switch p.Rotation.Type {
-	case "zstd", "gzip", "zip", "none":
+	case strings.EqualFold(trimmed, "zip"):
+		p.Rotation.Type = "zip"
+	case strings.EqualFold(trimmed, "none"):
+		p.Rotation.Type = "none"
 	default:
+		p.Rotation.Type = strings.ToLower(trimmed)
+
 		return fmt.Errorf("path[%d] (%s) %w: %s", idx, p.Name, ErrUnsupportedCompression, p.Rotation.Type)
 	}
 
