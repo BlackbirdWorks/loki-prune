@@ -6,7 +6,6 @@ import (
 	"context"
 	"fmt"
 	"io"
-	"io/fs"
 	"os"
 	"path/filepath"
 	"slices"
@@ -384,38 +383,14 @@ func collectAllRotations(archiveDir string, entries []os.DirEntry) []rotationIte
 
 // CalculateDirSize walks dir recursively and returns the total byte size and file count, skipping ignoreDir.
 func CalculateDirSize(dir, ignoreDir string) (int64, int, error) {
-	st, err := os.Stat(dir)
-	if err != nil {
-		return 0, 0, fmt.Errorf("stat path %s: %w", dir, err)
-	}
-	if !st.IsDir() {
-		return st.Size(), 1, nil
-	}
-
 	var totalSize int64
 	var fileCount int
-	cleanIgnore := filepath.Clean(ignoreDir)
-	cleanIgnorePrefix := cleanIgnore + string(filepath.Separator)
 
-	walkErr := filepath.WalkDir(dir, func(path string, d fs.DirEntry, wErr error) error {
-		if wErr != nil {
-			return wErr
-		}
-
-		if d.IsDir() {
-			if path == cleanIgnore || strings.HasPrefix(path, cleanIgnorePrefix) {
-				return filepath.SkipDir
-			}
-		} else if d.Type().IsRegular() {
-			info, statErr := d.Info()
-			if statErr != nil {
-				return statErr
-			}
-			totalSize += info.Size()
+	walkErr := WalkRegularFiles(dir, ignoreDir, WalkCallbacks{
+		OnFile: func(item FileItem) {
+			totalSize += item.Size
 			fileCount++
-		}
-
-		return nil
+		},
 	})
 
 	return totalSize, fileCount, walkErr
@@ -427,50 +402,17 @@ func CollectOldestItems(dir, ignoreDir string) ([]FileItem, error) {
 }
 
 func collectOldestItems(dir, ignoreDir string, sizeHint int) ([]FileItem, error) {
-	st, err := os.Stat(dir)
-	if err != nil {
-		return nil, fmt.Errorf("stat path %s: %w", dir, err)
-	}
-	if !st.IsDir() {
-		return []FileItem{{
-			Path:    dir,
-			Size:    st.Size(),
-			ModTime: st.ModTime(),
-		}}, nil
-	}
-
 	if sizeHint <= 0 {
 		sizeHint = defaultBatchCapacity
 	}
 
-	cleanIgnore := filepath.Clean(ignoreDir)
-	cleanIgnorePrefix := cleanIgnore + string(filepath.Separator)
 	entries := make([]FileItem, 0, sizeHint)
 
-	walkErr := filepath.WalkDir(dir, func(path string, d fs.DirEntry, wErr error) error {
-		if wErr != nil {
-			return wErr
-		}
-
-		if d.IsDir() {
-			if path == cleanIgnore || strings.HasPrefix(path, cleanIgnorePrefix) {
-				return filepath.SkipDir
-			}
-		} else if d.Type().IsRegular() {
-			info, statErr := d.Info()
-			if statErr != nil {
-				return statErr
-			}
-			entries = append(entries, FileItem{
-				Path:    path,
-				Size:    info.Size(),
-				ModTime: info.ModTime(),
-			})
-		}
-
-		return nil
+	walkErr := WalkRegularFiles(dir, ignoreDir, WalkCallbacks{
+		OnFile: func(item FileItem) {
+			entries = append(entries, item)
+		},
 	})
-
 	if walkErr != nil {
 		return nil, walkErr
 	}
