@@ -40,12 +40,13 @@ const (
 	// Pebi represents 1,125,899,906,842,624 bytes.
 	Pebi = Tebi * 1024
 
-	base10         = 10
-	floatPrecision = 2
-	bitSize64      = 64
-	unitLen1       = 1
-	unitLen2       = 2
-	unitLen3       = 3
+	base10        = 10
+	bitSize64     = 64
+	unitLen1      = 1
+	unitLen2      = 2
+	unitLen3      = 3
+	asciiLowerBit = 0x20
+	formatScale   = 100
 )
 
 // Parse converts a human-readable size string (e.g. "48GB", "500MiB", "10.5KB") into bytes.
@@ -55,29 +56,9 @@ func Parse(s string) (int64, error) {
 		return 0, fmt.Errorf("%w: %q", ErrInvalidFormat, s)
 	}
 
-	i := 0
-	hasDot := false
-	for i < len(trimmed) {
-		c := trimmed[i]
-		switch {
-		case c >= '0' && c <= '9':
-			i++
-		case c == '.' && !hasDot:
-			hasDot = true
-			i++
-		default:
-			goto parseNumber
-		}
-	}
-
-parseNumber:
+	i, intVal, fastInt := scanNumberPrefix(trimmed)
 	if i == 0 {
 		return 0, fmt.Errorf("%w: %q", ErrInvalidFormat, s)
-	}
-
-	val, err := strconv.ParseFloat(trimmed[:i], bitSize64)
-	if err != nil {
-		return 0, fmt.Errorf("%w: %q: %w", ErrInvalidFormat, trimmed[:i], err)
 	}
 
 	unitStr := strings.TrimSpace(trimmed[i:])
@@ -90,12 +71,56 @@ parseNumber:
 		return 0, err
 	}
 
+	if fastInt {
+		intMult := int64(mult)
+		if intVal > math.MaxInt64/intMult {
+			return 0, fmt.Errorf("%w: overflow: %q", ErrInvalidFormat, s)
+		}
+
+		return intVal * intMult, nil
+	}
+
+	val, parseErr := strconv.ParseFloat(trimmed[:i], bitSize64)
+	if parseErr != nil {
+		return 0, fmt.Errorf("%w: %q: %w", ErrInvalidFormat, trimmed[:i], parseErr)
+	}
+
 	product := val * mult
 	if math.IsNaN(product) || math.IsInf(product, 0) || product >= float64(math.MaxInt64) {
 		return 0, fmt.Errorf("%w: overflow: %q", ErrInvalidFormat, s)
 	}
 
 	return int64(product), nil
+}
+
+func scanNumberPrefix(trimmed string) (int, int64, bool) {
+	i := 0
+	hasDot := false
+	var intVal int64
+	intOverflow := false
+
+	for i < len(trimmed) {
+		c := trimmed[i]
+		switch {
+		case c >= '0' && c <= '9':
+			if !hasDot && !intOverflow {
+				d := int64(c - '0')
+				if intVal > (math.MaxInt64-d)/base10 {
+					intOverflow = true
+				} else {
+					intVal = intVal*base10 + d
+				}
+			}
+			i++
+		case c == '.' && !hasDot:
+			hasDot = true
+			i++
+		default:
+			return i, intVal, !hasDot && !intOverflow
+		}
+	}
+
+	return i, intVal, !hasDot && !intOverflow
 }
 
 func validateUnitString(unitStr string) bool {
@@ -142,33 +167,42 @@ func singleCharMultiplier(c byte) (float64, error) {
 }
 
 func twoCharMultiplier(unit string) (float64, error) {
-	switch {
-	case strings.EqualFold(unit, "KB"):
-		return Kilo, nil
-	case strings.EqualFold(unit, "MB"):
-		return Mega, nil
-	case strings.EqualFold(unit, "GB"):
-		return Giga, nil
-	case strings.EqualFold(unit, "TB"):
-		return Tera, nil
-	default:
-		return 0, fmt.Errorf("%w: %q", ErrUnknownUnit, unit)
+	b0 := unit[0] | asciiLowerBit
+	b1 := unit[1] | asciiLowerBit
+	if b1 == 'b' {
+		switch b0 {
+		case 'k':
+			return Kilo, nil
+		case 'm':
+			return Mega, nil
+		case 'g':
+			return Giga, nil
+		case 't':
+			return Tera, nil
+		}
 	}
+
+	return 0, fmt.Errorf("%w: %q", ErrUnknownUnit, unit)
 }
 
 func threeCharMultiplier(unit string) (float64, error) {
-	switch {
-	case strings.EqualFold(unit, "KiB"):
-		return Kibi, nil
-	case strings.EqualFold(unit, "MiB"):
-		return Mebi, nil
-	case strings.EqualFold(unit, "GiB"):
-		return Gibi, nil
-	case strings.EqualFold(unit, "TiB"):
-		return Tebi, nil
-	default:
-		return 0, fmt.Errorf("%w: %q", ErrUnknownUnit, unit)
+	b0 := unit[0] | asciiLowerBit
+	b1 := unit[1] | asciiLowerBit
+	b2 := unit[2] | asciiLowerBit
+	if b1 == 'i' && b2 == 'b' {
+		switch b0 {
+		case 'k':
+			return Kibi, nil
+		case 'm':
+			return Mebi, nil
+		case 'g':
+			return Gibi, nil
+		case 't':
+			return Tebi, nil
+		}
 	}
+
+	return 0, fmt.Errorf("%w: %q", ErrUnknownUnit, unit)
 }
 
 // Format formats a raw byte count into a human-friendly string (e.g. "48.25 GiB").
@@ -186,10 +220,13 @@ func Format(bytes int64) string {
 		exp++
 	}
 
-	val := float64(bytes) / float64(div)
+	rounded := int64(math.Round(float64(bytes) * float64(formatScale) / float64(div)))
+	whole := rounded / formatScale
+	frac := rounded % formatScale
+
 	var buf [32]byte
-	b := strconv.AppendFloat(buf[:0], val, 'f', floatPrecision, bitSize64)
-	b = append(b, ' ', "KMGTPE"[exp], 'i', 'B')
+	b := strconv.AppendInt(buf[:0], whole, base10)
+	b = append(b, '.', byte('0'+frac/base10), byte('0'+frac%base10), ' ', "KMGTPE"[exp], 'i', 'B')
 
 	return string(b)
 }

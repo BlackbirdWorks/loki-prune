@@ -30,6 +30,9 @@ const (
 type Client struct {
 	httpClient *http.Client
 	baseURL    string
+	flushURL   string
+	reloadURL  string
+	readyURL   string
 }
 
 // NewClient creates a new Loki API client.
@@ -44,8 +47,13 @@ func NewClient(baseURL string, timeout time.Duration) *Client {
 		IdleConnTimeout:     defaultIdleConnWait,
 	}
 
+	cleanBase := strings.TrimRight(baseURL, "/")
+
 	return &Client{
-		baseURL: strings.TrimRight(baseURL, "/"),
+		baseURL:   cleanBase,
+		flushURL:  cleanBase + "/flush",
+		reloadURL: cleanBase + "/runtime_config/reload",
+		readyURL:  cleanBase + "/ready",
 		httpClient: &http.Client{
 			Timeout:   timeout,
 			Transport: transport,
@@ -56,8 +64,7 @@ func NewClient(baseURL string, timeout time.Duration) *Client {
 // Flush triggers Loki to write all in-memory chunks/streams to disk.
 // Endpoint: POST /flush.
 func (c *Client) Flush(ctx context.Context) error {
-	url := fmt.Sprintf("%s/flush", c.baseURL)
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.flushURL, nil)
 	if err != nil {
 		return fmt.Errorf("creating flush request: %w", err)
 	}
@@ -74,6 +81,8 @@ func (c *Client) Flush(ctx context.Context) error {
 		return fmt.Errorf("%w: HTTP %d: %s", ErrLokiFlushFailed, resp.StatusCode, string(body))
 	}
 
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxResponseBodyRead))
+
 	return nil
 }
 
@@ -84,10 +93,10 @@ func (c *Client) Reload(ctx context.Context) error {
 		return err
 	}
 
-	url := fmt.Sprintf("%s/runtime_config/reload", c.baseURL)
-	req, reqErr := http.NewRequestWithContext(ctx, http.MethodPost, url, nil)
+	req, reqErr := http.NewRequestWithContext(ctx, http.MethodPost, c.reloadURL, nil)
 	if reqErr == nil {
 		if resp, doErr := c.httpClient.Do(req); doErr == nil {
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxResponseBodyRead))
 			_ = resp.Body.Close()
 		}
 	}
@@ -97,8 +106,7 @@ func (c *Client) Reload(ctx context.Context) error {
 
 // Ready checks if Loki is responsive.
 func (c *Client) Ready(ctx context.Context) bool {
-	url := fmt.Sprintf("%s/ready", c.baseURL)
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.readyURL, nil)
 	if err != nil {
 		return false
 	}
@@ -108,6 +116,8 @@ func (c *Client) Ready(ctx context.Context) bool {
 		return false
 	}
 	defer resp.Body.Close()
+
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxResponseBodyRead))
 
 	return resp.StatusCode == http.StatusOK
 }

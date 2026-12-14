@@ -4,11 +4,13 @@ package rotator
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -109,6 +111,9 @@ func stageRotationItems(
 	if !opts.DryRun {
 		createdDirs = make(map[string]struct{}, defaultCreatedDirCap)
 	}
+	if cap(result.MovedItems) == 0 && len(items) > 0 {
+		result.MovedItems = make([]FileItem, 0, min(len(items), defaultBatchCapacity))
+	}
 
 	for _, item := range items {
 		if ctx.Err() != nil {
@@ -137,7 +142,7 @@ func stageRotationItems(
 
 func uniqueRotationDirPath(archiveDir string) string {
 	timestamp := time.Now().UTC().Format("2006-01-02-150405")
-	baseName := fmt.Sprintf("rotation-%s", timestamp)
+	baseName := "rotation-" + timestamp
 
 	var names []string
 	if f, err := os.Open(archiveDir); err == nil {
@@ -147,7 +152,7 @@ func uniqueRotationDirPath(archiveDir string) string {
 
 	candidate := baseName
 	for seq := 1; rotationNameExists(candidate, names); seq++ {
-		candidate = fmt.Sprintf("%s-%d", baseName, seq)
+		candidate = baseName + "-" + strconv.Itoa(seq)
 	}
 
 	return filepath.Join(archiveDir, candidate)
@@ -255,7 +260,7 @@ func Compress(
 	comp *compressor.Compressor,
 	dryRun bool,
 ) error {
-	if _, err := os.Stat(archiveDir); os.IsNotExist(err) {
+	if _, err := os.Stat(archiveDir); errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
 
@@ -347,7 +352,7 @@ func EnforceRetention(ctx context.Context, archiveDir string, maxRotations int, 
 		return nil
 	}
 
-	if _, err := os.Stat(archiveDir); os.IsNotExist(err) {
+	if _, err := os.Stat(archiveDir); errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
 

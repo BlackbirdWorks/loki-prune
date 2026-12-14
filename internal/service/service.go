@@ -2,8 +2,8 @@ package service
 
 import (
 	"context"
+	"errors"
 	"fmt"
-	"math"
 	"os"
 	"sync"
 	"time"
@@ -161,8 +161,9 @@ func (s *Service) initEventPipeline(ctx context.Context) (<-chan struct{}, func(
 		_, _, _ = trk.Sync()
 		trk.Start(ctx)
 
-		forwarderWg.Add(1)
-		go s.forwardEvents(ctx, trk.Events(), combinedEvents, &forwarderWg)
+		forwarderWg.Go(func() {
+			s.forwardEvents(ctx, trk.Events(), combinedEvents)
+		})
 	}
 
 	cleanup := func() {
@@ -178,9 +179,7 @@ func (s *Service) forwardEvents(
 	ctx context.Context,
 	in <-chan struct{},
 	out chan<- struct{},
-	wg *sync.WaitGroup,
 ) {
-	defer wg.Done()
 	for {
 		select {
 		case <-ctx.Done():
@@ -226,7 +225,7 @@ func (s *Service) processPath(ctx context.Context, p config.PathConfig) (float64
 	log := logger.FromContext(ctx)
 	log.InfoContext(ctx, "Evaluating path", "name", p.Name, "path", p.Path)
 
-	if _, err := os.Stat(p.Path); os.IsNotExist(err) {
+	if _, err := os.Stat(p.Path); errors.Is(err, os.ErrNotExist) {
 		log.WarnContext(ctx, "Path does not exist, skipping", "path", p.Path)
 
 		return 0, nil
@@ -328,7 +327,7 @@ func (s *Service) checkDiskGuard(
 	}
 
 	diskRatio := usage.UsedPercent / percentFactor
-	ratio := math.Max(currentRatio, diskRatio)
+	ratio := max(currentRatio, diskRatio)
 
 	if usage.UsedPercent >= guardThreshold && !rotated && currentSize > 0 {
 		log := logger.FromContext(ctx)
@@ -384,9 +383,7 @@ func (s *Service) rotatePath(ctx context.Context, p config.PathConfig, currentSi
 	}
 
 	if trk != nil && !s.dryRun {
-		for _, item := range res.MovedItems {
-			trk.Remove(item.Path)
-		}
+		trk.RemoveBatch(res.MovedItems)
 	}
 
 	if s.cfg.Loki.ReloadEnabled() {
